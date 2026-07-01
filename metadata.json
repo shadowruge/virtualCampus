@@ -1,0 +1,6 @@
+{
+  "name": "Virtual Campus",
+  "description": "Uma sala de reuniões virtual interativa com visual isométrico 2.5D, rádio online integrada, salas temáticas e assistentes de inteligência artificial em cada ambiente.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
