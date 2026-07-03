@@ -3,6 +3,7 @@ import path from "path";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
+import { WebSocketServer, WebSocket } from "ws";
 
 dotenv.config();
 
@@ -145,6 +146,212 @@ app.post("/api/companion/chat", async (req, res) => {
   }
 });
 
+// Synchronized Full-Stack State Models
+interface RealUser {
+  id: string;
+  name: string;
+  avatar: string;
+  color: string;
+  room: string;
+  x: number;
+  y: number;
+  activity?: string;
+}
+
+interface StickyNote {
+  id: string;
+  text: string;
+  color: string;
+  author: string;
+}
+
+interface AgendaItem {
+  id: string;
+  text: string;
+  done: boolean;
+}
+
+interface IoTState {
+  ledState: boolean;
+  fanSpeed: "off" | "low" | "high";
+  tempCelsius: number;
+}
+
+// In-memory synchronized stores
+const activeUsers = new Map<WebSocket, RealUser>();
+let sharedQueue: string[] = ["peer-ana", "peer-pedro"];
+let sharedNotes: StickyNote[] = [
+  { id: "note-1", text: "Estudar conceitos de UI isométrica 🎨", color: "bg-amber-100 border-amber-300 text-amber-950", author: "Laura" },
+  { id: "note-2", text: "Integrar chamadas com Gemini no backend 🤖", color: "bg-sky-100 border-sky-300 text-sky-950", author: "Max" },
+];
+let sharedAgenda: AgendaItem[] = [
+  { id: "agenda-1", text: "Apresentação de novos membros do time", done: true },
+  { id: "agenda-2", text: "Planejamento do sprint e metas semanais", done: false },
+  { id: "agenda-3", text: "Demonstração prática de robótica (Leo)", done: false },
+];
+let sharedIoT: IoTState = {
+  ledState: false,
+  fanSpeed: "off",
+  tempCelsius: 24,
+};
+let chatMessages: any[] = []; // Chat history to seed joining clients
+
+function setupWebSockets(server: any) {
+  const wss = new WebSocketServer({ server });
+
+  wss.on("connection", (ws: WebSocket) => {
+    console.log("[WS] Client connected successfully");
+
+    ws.on("message", (rawMessage: string) => {
+      try {
+        const data = JSON.parse(rawMessage);
+
+        switch (data.type) {
+          case "join": {
+            const user = data.user as RealUser;
+            activeUsers.set(ws, user);
+            console.log(`[WS] User joined: ${user.name} (${user.id})`);
+
+            // 1. Broadcast the updated user list to everyone
+            broadcastUsersList(wss);
+
+            // 2. Feed the new client with the synchronized current office state
+            ws.send(
+              JSON.stringify({
+                type: "init",
+                notes: sharedNotes,
+                agendaItems: sharedAgenda,
+                iot: sharedIoT,
+                queue: sharedQueue,
+                chatHistory: chatMessages,
+              })
+            );
+            break;
+          }
+
+          case "update_user": {
+            const user = data.user as RealUser;
+            if (activeUsers.has(ws)) {
+              activeUsers.set(ws, user);
+              broadcastUsersList(wss);
+            }
+            break;
+          }
+
+          case "chat": {
+            const msg = data.message;
+            chatMessages.push(msg);
+            if (chatMessages.length > 100) {
+              chatMessages.shift();
+            }
+            // Relay chat message to everyone else
+            broadcastToOthers(wss, ws, { type: "chat", message: msg });
+            break;
+          }
+
+          case "sync_notes": {
+            sharedNotes = data.notes;
+            broadcastToOthers(wss, ws, { type: "sync_notes", notes: sharedNotes });
+            break;
+          }
+
+          case "sync_agenda": {
+            sharedAgenda = data.agendaItems;
+            broadcastToOthers(wss, ws, { type: "sync_agenda", agendaItems: sharedAgenda });
+            break;
+          }
+
+          case "sync_iot": {
+            sharedIoT = data.iot;
+            broadcastToOthers(wss, ws, { type: "sync_iot", iot: sharedIoT });
+            break;
+          }
+
+          case "sync_queue": {
+            sharedQueue = data.queue;
+            broadcastToOthers(wss, ws, { type: "sync_queue", queue: sharedQueue });
+            break;
+          }
+
+          case "broadcast_announcement": {
+            const announcement = {
+              id: `announcement-${Date.now()}`,
+              author: "Sistema",
+              text: `📢 ${data.author} anuncia no Campus: "${data.text}"`,
+              timestamp: Date.now(),
+              isSystem: true,
+            };
+            chatMessages.push(announcement);
+            if (chatMessages.length > 100) chatMessages.shift();
+            broadcastToAll(wss, { type: "chat", message: announcement });
+            break;
+          }
+
+          default:
+            console.warn("[WS] Unknown event type:", data.type);
+        }
+      } catch (err) {
+        console.error("[WS] Error parsing incoming message:", err);
+      }
+    });
+
+    ws.on("close", () => {
+      const userObj = activeUsers.get(ws);
+      if (userObj) {
+        console.log(`[WS] User disconnected: ${userObj.name} (${userObj.id})`);
+
+        // Notify others with a system message
+        const leaveMsg = {
+          id: `sys-leave-${Date.now()}`,
+          author: "Sistema",
+          text: `🚶 ${userObj.name} desconectou do campus.`,
+          timestamp: Date.now(),
+          isSystem: true,
+        };
+        chatMessages.push(leaveMsg);
+        if (chatMessages.length > 100) chatMessages.shift();
+
+        broadcastToOthers(wss, ws, { type: "chat", message: leaveMsg });
+
+        activeUsers.delete(ws);
+        broadcastUsersList(wss);
+      }
+    });
+
+    ws.on("error", (err) => {
+      console.error("[WS] Connection error:", err);
+    });
+  });
+}
+
+function broadcastUsersList(wss: WebSocketServer) {
+  const users = Array.from(activeUsers.values());
+  const payload = JSON.stringify({ type: "users_list", users });
+  wss.clients.forEach((client) => {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(payload);
+    }
+  });
+}
+
+function broadcastToOthers(wss: WebSocketServer, senderWs: WebSocket, data: any) {
+  const payload = JSON.stringify(data);
+  wss.clients.forEach((client) => {
+    if (client !== senderWs && client.readyState === WebSocket.OPEN) {
+      client.send(payload);
+    }
+  });
+}
+
+function broadcastToAll(wss: WebSocketServer, data: any) {
+  const payload = JSON.stringify(data);
+  wss.clients.forEach((client) => {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(payload);
+    }
+  });
+}
+
 // Start Express Server & Vite
 async function start() {
   if (process.env.NODE_ENV !== "production") {
@@ -163,9 +370,12 @@ async function start() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`[Virtual Campus] Server running at http://0.0.0.0:${PORT}`);
   });
+
+  // Setup WebSocket Server bound to the exact same HTTP server instance
+  setupWebSockets(server);
 }
 
 start().catch((err) => {

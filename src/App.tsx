@@ -52,6 +52,142 @@ export default function App() {
     { id: "note-2", text: "Integrar chamadas com Gemini no backend 🤖", color: "bg-sky-100 border-sky-300 text-sky-950", author: "Max" },
   ]);
 
+  // WebSocket Real-Time Synchronization State & References
+  const socketRef = useRef<WebSocket | null>(null);
+  const [realPeers, setRealPeers] = useState<User[]>([]);
+  const allPeers = [...peers, ...realPeers];
+
+  // Helper to sync IoT state to WebSocket
+  const syncIotToSocket = (led: boolean, fan: "off" | "low" | "high", temp: number) => {
+    if (socketRef.current?.readyState === WebSocket.OPEN) {
+      socketRef.current.send(
+        JSON.stringify({
+          type: "sync_iot",
+          iot: { ledState: led, fanSpeed: fan, tempCelsius: temp },
+        })
+      );
+    }
+  };
+
+  // Setup WebSocket connection
+  useEffect(() => {
+    if (screen !== "campus" || !currentUser) return;
+
+    const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${wsProtocol}//${window.location.host}`;
+
+    console.log("[WS Client] Connecting to:", wsUrl);
+    const socket = new WebSocket(wsUrl);
+    socketRef.current = socket;
+
+    socket.onopen = () => {
+      console.log("[WS Client] Connected successfully!");
+      socket.send(
+        JSON.stringify({
+          type: "join",
+          user: currentUser,
+        })
+      );
+    };
+
+    socket.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+
+        switch (data.type) {
+          case "init": {
+            if (data.notes) setNotes(data.notes);
+            if (data.agendaItems) setAgendaItems(data.agendaItems);
+            if (data.iot) {
+              setLedState(data.iot.ledState);
+              setFanSpeed(data.iot.fanSpeed);
+              setTempCelsius(data.iot.tempCelsius);
+            }
+            if (data.queue) setQueue(data.queue);
+            if (data.chatHistory && data.chatHistory.length > 0) {
+              setMessages((prev) => {
+                const welcome = prev.filter((m) => m.id.startsWith("welcome"));
+                const historyMap = new Map();
+                data.chatHistory.forEach((m: any) => {
+                  const processedMsg = { ...m, isOwn: m.author === currentUser.name };
+                  historyMap.set(m.id, processedMsg);
+                });
+                return [...welcome, ...Array.from(historyMap.values())];
+              });
+            }
+            break;
+          }
+
+          case "users_list": {
+            const list = data.users as User[];
+            const others = list.filter((u) => u.id !== currentUser.id);
+            setRealPeers(others);
+            break;
+          }
+
+          case "chat": {
+            setMessages((prev) => {
+              if (prev.some((m) => m.id === data.message.id)) return prev;
+              const msg = { ...data.message, isOwn: data.message.author === currentUser.name };
+              return [...prev, msg];
+            });
+            break;
+          }
+
+          case "sync_notes": {
+            setNotes(data.notes);
+            break;
+          }
+
+          case "sync_agenda": {
+            setAgendaItems(data.agendaItems);
+            break;
+          }
+
+          case "sync_iot": {
+            setLedState(data.iot.ledState);
+            setFanSpeed(data.iot.fanSpeed);
+            setTempCelsius(data.iot.tempCelsius);
+            break;
+          }
+
+          case "sync_queue": {
+            setQueue(data.queue);
+            break;
+          }
+        }
+      } catch (err) {
+        console.error("[WS Client] Error handling message:", err);
+      }
+    };
+
+    socket.onclose = (event) => {
+      console.log("[WS Client] Disconnected:", event.reason);
+    };
+
+    socket.onerror = (err) => {
+      console.error("[WS Client] Socket error:", err);
+    };
+
+    return () => {
+      console.log("[WS Client] Cleaning up connection");
+      socket.close();
+      socketRef.current = null;
+    };
+  }, [screen, currentUser?.id]);
+
+  // Sync current user coordinates & metadata to WebSocket
+  useEffect(() => {
+    if (screen === "campus" && currentUser && socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
+      socketRef.current.send(
+        JSON.stringify({
+          type: "update_user",
+          user: currentUser,
+        })
+      );
+    }
+  }, [currentUser?.x, currentUser?.y, currentUser?.room, currentUser?.activity, screen]);
+
   // Audio Radio States
   const [isRadioPlaying, setIsRadioPlaying] = useState(false);
   const [selectedStationUrl, setSelectedStationUrl] = useState(RADIO_STATIONS[0].url);
@@ -171,17 +307,22 @@ export default function App() {
 
     if (isCurrentlyInQueue) {
       // Leave queue
-      setQueue((prev) => prev.filter((id) => id !== currentUser.id));
-      setMessages((prevMsg) => [
-        ...prevMsg,
-        {
-          id: `queue-leave-${timestamp}-${uniqueSuffix}`,
-          author: "Sistema",
-          text: `🚶 Você saiu da fila de espera virtual.`,
-          timestamp,
-          isSystem: true,
-        }
-      ]);
+      const updatedQueue = queue.filter((id) => id !== currentUser.id);
+      setQueue(updatedQueue);
+
+      const sysMsg = {
+        id: `queue-leave-${timestamp}-${uniqueSuffix}`,
+        author: "Sistema",
+        text: `🚶 ${currentUser.name} saiu da fila de espera virtual.`,
+        timestamp,
+        isSystem: true,
+      };
+      setMessages((prevMsg) => [...prevMsg, sysMsg]);
+
+      if (socketRef.current?.readyState === WebSocket.OPEN) {
+        socketRef.current.send(JSON.stringify({ type: "sync_queue", queue: updatedQueue }));
+        socketRef.current.send(JSON.stringify({ type: "chat", message: sysMsg }));
+      }
     } else {
       // Join queue (max 5 slots)
       if (queue.length >= 5) {
@@ -198,22 +339,22 @@ export default function App() {
         return;
       }
 
-      setQueue((prev) => {
-        if (prev.includes(currentUser.id)) return prev;
-        if (prev.length >= 5) return prev;
-        return [...prev, currentUser.id];
-      });
+      const updatedQueue = [...queue, currentUser.id];
+      setQueue(updatedQueue);
 
-      setMessages((prevMsg) => [
-        ...prevMsg,
-        {
-          id: `queue-join-self-${timestamp}-${uniqueSuffix}`,
-          author: "Sistema",
-          text: `🎫 Você entrou na fila de espera virtual! Sua posição é #${queue.length + 1}.`,
-          timestamp,
-          isSystem: true,
-        }
-      ]);
+      const sysMsg = {
+        id: `queue-join-${timestamp}-${uniqueSuffix}`,
+        author: "Sistema",
+        text: `🎫 ${currentUser.name} entrou na fila de espera virtual! Sua posição é #${updatedQueue.length}.`,
+        timestamp,
+        isSystem: true,
+      };
+      setMessages((prevMsg) => [...prevMsg, sysMsg]);
+
+      if (socketRef.current?.readyState === WebSocket.OPEN) {
+        socketRef.current.send(JSON.stringify({ type: "sync_queue", queue: updatedQueue }));
+        socketRef.current.send(JSON.stringify({ type: "chat", message: sysMsg }));
+      }
     }
   };
 
@@ -225,43 +366,50 @@ export default function App() {
     const timestamp = Date.now();
     const uniqueSuffix = Math.floor(Math.random() * 1000000);
 
-    setQueue((prev) => {
-      if (prev.length >= 5) return prev;
-      return [...prev, randomPeer.id];
-    });
+    const updatedQueue = [...queue, randomPeer.id];
+    if (updatedQueue.length > 5) return;
 
-    setMessages((prevMsg) => [
-      ...prevMsg,
-      {
-        id: `queue-join-${timestamp}-${uniqueSuffix}`,
-        author: "Sistema",
-        text: `🎫 ${randomPeer.name} entrou na fila de espera virtual.`,
-        timestamp: Date.now(),
-        isSystem: true,
-      }
-    ]);
+    setQueue(updatedQueue);
+
+    const sysMsg = {
+      id: `queue-join-${timestamp}-${uniqueSuffix}`,
+      author: "Sistema",
+      text: `🎫 ${randomPeer.name} entrou na fila de espera virtual.`,
+      timestamp,
+      isSystem: true,
+    };
+    setMessages((prevMsg) => [...prevMsg, sysMsg]);
+
+    if (socketRef.current?.readyState === WebSocket.OPEN) {
+      socketRef.current.send(JSON.stringify({ type: "sync_queue", queue: updatedQueue }));
+      socketRef.current.send(JSON.stringify({ type: "chat", message: sysMsg }));
+    }
   };
 
   const handleCallNextInQueue = () => {
     if (queue.length === 0) return;
     const nextUserId = queue[0];
-    const nextUser = nextUserId === currentUser?.id ? currentUser : peers.find((p) => p.id === nextUserId);
+    const nextUser = nextUserId === currentUser?.id ? currentUser : allPeers.find((p) => p.id === nextUserId);
     const timestamp = Date.now();
     const uniqueSuffix = Math.floor(Math.random() * 1000000);
 
-    setQueue((prev) => prev.slice(1));
+    const updatedQueue = queue.slice(1);
+    setQueue(updatedQueue);
 
     if (nextUser) {
-      setMessages((prevMsg) => [
-        ...prevMsg,
-        {
-          id: `queue-call-${timestamp}-${uniqueSuffix}`,
-          author: "Sistema",
-          text: `🔊 Atenção! ${nextUser.name} foi chamado(a) para atendimento/reunião!`,
-          timestamp: Date.now(),
-          isSystem: true,
-        }
-      ]);
+      const sysMsg = {
+        id: `queue-call-${timestamp}-${uniqueSuffix}`,
+        author: "Sistema",
+        text: `🔊 Atenção! ${nextUser.name} foi chamado(a) para atendimento/reunião!`,
+        timestamp: Date.now(),
+        isSystem: true,
+      };
+      setMessages((prevMsg) => [...prevMsg, sysMsg]);
+
+      if (socketRef.current?.readyState === WebSocket.OPEN) {
+        socketRef.current.send(JSON.stringify({ type: "sync_queue", queue: updatedQueue }));
+        socketRef.current.send(JSON.stringify({ type: "chat", message: sysMsg }));
+      }
     }
   };
 
@@ -621,6 +769,13 @@ export default function App() {
 
     setMessages((prev) => [...prev, newMsg]);
 
+    if (socketRef.current?.readyState === WebSocket.OPEN) {
+      socketRef.current.send(JSON.stringify({
+        type: "chat",
+        message: newMsg
+      }));
+    }
+
     // Simple auto-reply simulations if users talk directly to room bots in global chat
     const activeRoom = ROOMS.find((r) => r.id === currentRoomId);
     if (activeRoom && text.toLowerCase().includes(activeRoom.companionName.toLowerCase())) {
@@ -714,27 +869,47 @@ export default function App() {
       color,
       author: currentUser.name,
     };
-    setNotes((prev) => [...prev, newNote]);
+    setNotes((prev) => {
+      const updated = [...prev, newNote];
+      if (socketRef.current?.readyState === WebSocket.OPEN) {
+        socketRef.current.send(JSON.stringify({ type: "sync_notes", notes: updated }));
+      }
+      return updated;
+    });
   };
 
   const handleDeleteNote = (id: string) => {
-    setNotes((prev) => prev.filter((n) => n.id !== id));
+    setNotes((prev) => {
+      const updated = prev.filter((n) => n.id !== id);
+      if (socketRef.current?.readyState === WebSocket.OPEN) {
+        socketRef.current.send(JSON.stringify({ type: "sync_notes", notes: updated }));
+      }
+      return updated;
+    });
   };
 
   // Meeting Room item actions
   const handleToggleAgenda = (id: string) => {
-    setAgendaItems((prev) =>
-      prev.map((item) => (item.id === id ? { ...item, done: !item.done } : item))
-    );
+    setAgendaItems((prev) => {
+      const updated = prev.map((item) => (item.id === id ? { ...item, done: !item.done } : item));
+      if (socketRef.current?.readyState === WebSocket.OPEN) {
+        socketRef.current.send(JSON.stringify({ type: "sync_agenda", agendaItems: updated }));
+      }
+      return updated;
+    });
   };
 
   const handleAddAgenda = (e: React.FormEvent) => {
     e.preventDefault();
     if (newAgendaText.trim()) {
-      setAgendaItems((prev) => [
-        ...prev,
-        { id: `agenda-${Date.now()}`, text: newAgendaText.trim(), done: false },
-      ]);
+      const newAgendaItem = { id: `agenda-${Date.now()}`, text: newAgendaText.trim(), done: false };
+      setAgendaItems((prev) => {
+        const updated = [...prev, newAgendaItem];
+        if (socketRef.current?.readyState === WebSocket.OPEN) {
+          socketRef.current.send(JSON.stringify({ type: "sync_agenda", agendaItems: updated }));
+        }
+        return updated;
+      });
       setNewAgendaText("");
     }
   };
@@ -807,18 +982,25 @@ export default function App() {
     e.preventDefault();
     if (!currentUser || !broadcastText.trim()) return;
 
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: `broadcast-${Date.now()}`,
-        author: "📢 TRANSMISSÃO DO PÓDIO",
-        avatar: "🎙️",
-        text: `🚨 ANÚNCIO DE ${currentUser.name.toUpperCase()}: "${broadcastText.trim()}"`,
-        timestamp: Date.now(),
-        room: "global",
-        isSystem: false,
-      },
-    ]);
+    const newMsg = {
+      id: `broadcast-${Date.now()}`,
+      author: "📢 TRANSMISSÃO DO PÓDIO",
+      avatar: "🎙️",
+      text: `🚨 ANÚNCIO DE ${currentUser.name.toUpperCase()}: "${broadcastText.trim()}"`,
+      timestamp: Date.now(),
+      room: "global",
+      isSystem: false,
+    };
+
+    setMessages((prev) => [...prev, newMsg]);
+
+    if (socketRef.current?.readyState === WebSocket.OPEN) {
+      socketRef.current.send(JSON.stringify({
+        type: "broadcast_announcement",
+        text: broadcastText.trim(),
+        author: currentUser.name
+      }));
+    }
 
     setBroadcastText("");
     setActivePropInteraction(null);
@@ -1007,7 +1189,7 @@ export default function App() {
         <div className="lg:col-span-8 space-y-6">
           <div className="flex flex-col sm:flex-row justify-between sm:items-end gap-3 mb-4">
             <h2 className="text-2xl font-light italic text-white flex items-center gap-4">
-              Virtual Campus <span className="text-xs font-mono text-slate-500 not-italic">[{peers.length + 1} ativos / 2.5D Grid]</span>
+              Virtual Campus <span className="text-xs font-mono text-slate-500 not-italic">[{allPeers.length + 1} ativos / 2.5D Grid]</span>
             </h2>
             <div className="flex gap-2">
               <button 
@@ -1084,7 +1266,7 @@ export default function App() {
             <div className="flex gap-3 overflow-x-auto pb-2 pt-1 custom-scrollbar snap-x">
               {ROOMS.map((room) => {
                 const isCurrent = currentRoomId === room.id;
-                const roomPeers = peers.filter(p => p.room === room.id);
+                const roomPeers = allPeers.filter(p => p.room === room.id);
                 const totalPeople = roomPeers.length + (isCurrent ? 1 : 0);
                 
                 return (
@@ -1157,7 +1339,7 @@ export default function App() {
             <CampusMap
               rooms={ROOMS}
               currentUser={currentUser}
-              peers={ghostMode ? [] : peers}
+              peers={ghostMode ? [] : allPeers}
               queue={queue}
               onRoomSelect={handleRoomSelect}
               onMapClick={handleMapClick}
@@ -1224,7 +1406,7 @@ export default function App() {
                   tempCelsius={tempCelsius}
                   isRadioPlaying={isRadioPlaying}
                   activeStationName={activeStation?.name}
-                  totalPeople={peers.filter((p) => p.room === activeRoom.id).length + (currentUser.room === activeRoom.id ? 1 : 0)}
+                  totalPeople={allPeers.filter((p) => p.room === activeRoom.id).length + (currentUser.room === activeRoom.id ? 1 : 0)}
                 />
               ) : (
                 <div className="bg-slate-900/50 border border-slate-800 p-5 rounded-2xl flex flex-col justify-between h-full min-h-[360px] shadow-xl">
@@ -1571,10 +1753,12 @@ export default function App() {
                       <button
                         id="mechanicsLedButton"
                         onClick={() => {
-                          setLedState(!ledState);
+                          const nextLed = !ledState;
+                          setLedState(nextLed);
+                          syncIotToSocket(nextLed, fanSpeed, tempCelsius);
                           setMessages((prev) => [
                             ...prev,
-                            { id: `led-${Date.now()}`, author: "Sistema", text: `💡 LED Piloto do Workspace mecânico ${!ledState ? "Ligado" : "Desligado"}`, timestamp: Date.now(), isSystem: true },
+                            { id: `led-${Date.now()}`, author: "Sistema", text: `💡 LED Piloto do Workspace mecânico ${nextLed ? "Ligado" : "Desligado"}`, timestamp: Date.now(), isSystem: true },
                           ]);
                         }}
                         className="bg-purple-600 hover:bg-purple-500 text-[10px] text-slate-950 font-bold px-2 py-0.5 rounded font-mono uppercase cursor-pointer"
@@ -1592,7 +1776,10 @@ export default function App() {
                       <div className="flex gap-1">
                         <button
                           id="mechanicsFanLow"
-                          onClick={() => setFanSpeed("low")}
+                          onClick={() => {
+                            setFanSpeed("low");
+                            syncIotToSocket(ledState, "low", tempCelsius);
+                          }}
                           className={`text-[9px] font-bold px-1.5 rounded font-mono ${
                             fanSpeed === "low" ? "bg-purple-600 text-slate-950 font-bold" : "bg-slate-800 text-slate-400"
                           }`}
@@ -1601,7 +1788,10 @@ export default function App() {
                         </button>
                         <button
                           id="mechanicsFanHigh"
-                          onClick={() => setFanSpeed("high")}
+                          onClick={() => {
+                            setFanSpeed("high");
+                            syncIotToSocket(ledState, "high", tempCelsius);
+                          }}
                           className={`text-[9px] font-bold px-1.5 rounded font-mono ${
                             fanSpeed === "high" ? "bg-purple-600 text-slate-950 font-bold animate-pulse" : "bg-slate-800 text-slate-400"
                           }`}
@@ -1610,7 +1800,10 @@ export default function App() {
                         </button>
                         <button
                           id="mechanicsFanOff"
-                          onClick={() => setFanSpeed("off")}
+                          onClick={() => {
+                            setFanSpeed("off");
+                            syncIotToSocket(ledState, "off", tempCelsius);
+                          }}
                           className={`text-[9px] font-bold px-1.5 rounded font-mono ${
                             fanSpeed === "off" ? "bg-red-950 text-red-400" : "bg-slate-800 text-slate-400"
                           }`}
@@ -1627,14 +1820,26 @@ export default function App() {
                       <div className="flex gap-1.5">
                         <button
                           id="mechanicsTempDown"
-                          onClick={() => setTempCelsius((t) => Math.max(16, t - 1))}
+                          onClick={() => {
+                            setTempCelsius((t) => {
+                              const nextT = Math.max(16, t - 1);
+                              syncIotToSocket(ledState, fanSpeed, nextT);
+                              return nextT;
+                            });
+                          }}
                           className="w-5 h-5 rounded bg-slate-800 text-xs font-bold text-slate-300 flex items-center justify-center hover:bg-slate-700 cursor-pointer"
                         >
                           -
                         </button>
                         <button
                           id="mechanicsTempUp"
-                          onClick={() => setTempCelsius((t) => Math.min(38, t + 1))}
+                          onClick={() => {
+                            setTempCelsius((t) => {
+                              const nextT = Math.min(38, t + 1);
+                              syncIotToSocket(ledState, fanSpeed, nextT);
+                              return nextT;
+                            });
+                          }}
                           className="w-5 h-5 rounded bg-slate-800 text-xs font-bold text-slate-300 flex items-center justify-center hover:bg-slate-700 cursor-pointer"
                         >
                           +
